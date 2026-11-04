@@ -1,0 +1,85 @@
+import time
+from typing import Any, Dict, List, Literal, Optional, Union
+from pydantic import BaseModel, Field
+
+
+class ChatMessage(BaseModel):
+    role: str = Field(..., description="Role of the message author (system, user, assistant)")
+    content: Union[str, List[Any]] = Field(..., description="Content of the message")
+
+
+class ChatCompletionRequest(BaseModel):
+    model: Optional[str] = Field(default=None, description="Model ID to use for completion")
+    messages: List[ChatMessage] = Field(..., description="List of messages comprising the conversation")
+    stream: bool = Field(default=False, description="Whether to stream response tokens via SSE")
+    conversation_id: Optional[str] = Field(default=None, description="Antigravity conversation ID to resume")
+    mode: Optional[str] = Field(default=None, description="Execution mode (accept-edits, auto, plan)")
+    effort: Optional[str] = Field(default=None, description="Reasoning effort (low, medium, high, xhigh, max)")
+    cwd: Optional[str] = Field(default=None, description="Working directory for the agent execution")
+    dangerously_skip_permissions: Optional[bool] = Field(
+        default=None, description="Override permission prompts"
+    )
+
+    # Extra OpenAI compatibility fields (ignored safely if passed by clients)
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    max_tokens: Optional[int] = None
+    presence_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    user: Optional[str] = None
+
+
+class AgentRunRequest(BaseModel):
+    prompt: str = Field(..., description="Instruction or task for the Antigravity agent")
+    conversation_id: Optional[str] = Field(default=None, description="Antigravity conversation ID to resume")
+    model: Optional[str] = Field(default=None, description="Target model ID")
+    mode: Optional[str] = Field(default=None, description="Execution mode: accept-edits, auto, plan")
+    effort: Optional[str] = Field(default=None, description="Reasoning effort: low, medium, high, xhigh, max")
+    cwd: Optional[str] = Field(default=None, description="Working directory for the agent")
+    stream: bool = Field(default=False, description="Stream raw NDJSON/SSE events")
+    dangerously_skip_permissions: Optional[bool] = Field(
+        default=None, description="Bypass tool approval prompts"
+    )
+
+
+class ModelCard(BaseModel):
+    id: str
+    object: str = "model"
+    created: int = Field(default_factory=lambda: int(time.time()))
+    owned_by: str = "antigravity"
+
+
+class ModelListResponse(BaseModel):
+    object: str = "list"
+    data: List[ModelCard]
+
+
+class HealthResponse(BaseModel):
+    status: str = "ok"
+    version: str = "0.1.0"
+    rotator_online: bool
+    rotator_url: Optional[str] = None
+    safe_mode: bool
+    default_model: str
+
+
+class CleanupRequest(BaseModel):
+    conversation_id: Optional[str] = Field(
+        default=None,
+        description="Optional single conversation ID to delete. If omitted, cleans up all API sessions.",
+    )
+    only_api: bool = Field(
+        default=True,
+        description="Safety guard: if True, only allows deleting conversations prefixed with [API] or from antigravity-api",
+    )
+    older_than_seconds: Optional[int] = Field(
+        default=None,
+        description="Optional minimum age in seconds to clean up",
+    )
+
+
+class CleanupResponse(BaseModel):
+    status: str = "ok"
+    deleted_count: int
+    deleted_conversations: List[Dict[str, str]]
+
