@@ -102,7 +102,8 @@ exit /b 0
 
 :do_cleanup
 echo [INFO] Triggering Garbage Collection to clean API temporary sessions...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& { try { $res = Invoke-RestMethod -Method Post -Uri 'http://%HOST%:%PORT%/v1/cleanup' -ContentType 'application/json' -Body '{\"only_api\": true}'; Write-Host ('[OK] Deleted ' + $res.deleted_count + ' temporary API sessions.'); $res.deleted_conversations | ForEach-Object { Write-Host ('  - ' + $_.id + ': ' + $_.title) } } catch { Write-Host ('[ERROR] Failed to call cleanup: ' + $_) } }"
+call :ensure_venv
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& { try { $h = Invoke-RestMethod -Uri 'http://%HOST%:%PORT%/health' -TimeoutSec 2 -ErrorAction Stop; $res = Invoke-RestMethod -Method Post -Uri 'http://%HOST%:%PORT%/v1/cleanup' -ContentType 'application/json' -Body '{\"only_api\": true}'; Write-Host ('[OK] Deleted ' + $res.deleted_count + ' temporary API sessions.'); $res.deleted_conversations | ForEach-Object { Write-Host ('  - ' + $_.id + ': ' + $_.title) } } catch { Write-Host '[INFO] API server is offline. Performing direct cleanup via Python...'; & '%VENV_PYTHON%' -c \"import asyncio, json; from app.bridge import bridge; res = asyncio.run(bridge.cleanup_conversations(only_api=True)); print(f'[OK] Deleted {res[\"\"deleted_count\"\"]} temporary API sessions.'); [print(f'  - {c[\"\"id\"\"]}: {c[\"\"title\"\"]}') for c in res[\"\"deleted_conversations\"\"]]\" } }"
 exit /b %ERRORLEVEL%
 
 :do_help

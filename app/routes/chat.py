@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -49,6 +50,12 @@ async def chat_completions(
     Supports both streaming (SSE) and synchronous responses, conversation continuation,
     and automatic [API] prefix tagging on first turn.
     """
+    if request.cwd and not os.path.isdir(request.cwd):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Working directory does not exist or is not a directory: {request.cwd}",
+        )
+
     conversation_id = request.conversation_id or x_conversation_id
     prompt = _extract_prompt(request, conversation_id)
 

@@ -4,18 +4,50 @@ from pydantic import BaseModel, Field
 
 
 class ChatMessage(BaseModel):
-    role: str = Field(..., description="Role of the message author (system, user, assistant)")
-    content: Union[str, List[Any]] = Field(..., description="Content of the message")
+    role: str = Field(
+        default="user",
+        description="Role of the message author (system, user, assistant)",
+        examples=["user"],
+    )
+    content: Union[str, List[Any]] = Field(
+        ...,
+        description="Content of the message",
+        examples=["Hello! What models are available?"],
+    )
 
 
 class ChatCompletionRequest(BaseModel):
-    model: Optional[str] = Field(default=None, description="Model ID to use for completion")
-    messages: List[ChatMessage] = Field(..., description="List of messages comprising the conversation")
+    model: Optional[str] = Field(
+        default=None,
+        description="Model ID to use for completion (e.g. gemini-3.8-flash-high)",
+        examples=["gemini-3.8-flash-high"],
+    )
+    messages: List[ChatMessage] = Field(
+        ...,
+        description="List of messages comprising the conversation",
+        examples=[[{"role": "user", "content": "Hello! What can you do?"}]],
+    )
     stream: bool = Field(default=False, description="Whether to stream response tokens via SSE")
-    conversation_id: Optional[str] = Field(default=None, description="Antigravity conversation ID to resume")
-    mode: Optional[str] = Field(default=None, description="Execution mode (accept-edits, auto, plan)")
-    effort: Optional[str] = Field(default=None, description="Reasoning effort (low, medium, high, xhigh, max)")
-    cwd: Optional[str] = Field(default=None, description="Working directory for the agent execution")
+    conversation_id: Optional[str] = Field(
+        default=None,
+        description="Antigravity conversation ID to resume (UUID)",
+        examples=[None],
+    )
+    mode: Optional[Literal["accept-edits", "auto", "plan"]] = Field(
+        default=None,
+        description="Execution mode (accept-edits, auto, plan)",
+        examples=["accept-edits"],
+    )
+    effort: Optional[Literal["low", "medium", "high", "xhigh", "max"]] = Field(
+        default=None,
+        description="Reasoning effort (low, medium, high, xhigh, max)",
+        examples=["high"],
+    )
+    cwd: Optional[str] = Field(
+        default=None,
+        description="Working directory for the agent execution (defaults to workspace)",
+        examples=[None],
+    )
     dangerously_skip_permissions: Optional[bool] = Field(
         default=None, description="Override permission prompts"
     )
@@ -30,12 +62,36 @@ class ChatCompletionRequest(BaseModel):
 
 
 class AgentRunRequest(BaseModel):
-    prompt: str = Field(..., description="Instruction or task for the Antigravity agent")
-    conversation_id: Optional[str] = Field(default=None, description="Antigravity conversation ID to resume")
-    model: Optional[str] = Field(default=None, description="Target model ID")
-    mode: Optional[str] = Field(default=None, description="Execution mode: accept-edits, auto, plan")
-    effort: Optional[str] = Field(default=None, description="Reasoning effort: low, medium, high, xhigh, max")
-    cwd: Optional[str] = Field(default=None, description="Working directory for the agent")
+    prompt: str = Field(
+        ...,
+        description="Instruction or task for the Antigravity agent",
+        examples=["Analyze repository structure and summarize"],
+    )
+    conversation_id: Optional[str] = Field(
+        default=None,
+        description="Antigravity conversation ID to resume (UUID)",
+        examples=[None],
+    )
+    model: Optional[str] = Field(
+        default=None,
+        description="Target model ID",
+        examples=["gemini-3.8-flash-high"],
+    )
+    mode: Optional[Literal["accept-edits", "auto", "plan"]] = Field(
+        default=None,
+        description="Execution mode: accept-edits, auto, plan",
+        examples=["accept-edits"],
+    )
+    effort: Optional[Literal["low", "medium", "high", "xhigh", "max"]] = Field(
+        default=None,
+        description="Reasoning effort: low, medium, high, xhigh, max",
+        examples=["high"],
+    )
+    cwd: Optional[str] = Field(
+        default=None,
+        description="Working directory for the agent (defaults to workspace)",
+        examples=[None],
+    )
     stream: bool = Field(default=False, description="Stream raw NDJSON/SSE events")
     dangerously_skip_permissions: Optional[bool] = Field(
         default=None, description="Bypass tool approval prompts"

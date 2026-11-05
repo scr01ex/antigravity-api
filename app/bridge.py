@@ -28,6 +28,7 @@ class AgyBridge:
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or get_settings()
         self._cached_models: Optional[List[Dict[str, Any]]] = None
+        self._api_conversation_ids: set = set()
 
     def _resolve_agy_binary(self) -> str:
         """
@@ -72,16 +73,22 @@ class AgyBridge:
         candidates = [
             home / ".gemini" / "antigravity-cli",
             home / ".gemini" / "antigravity",
+            home / ".gemini" / "antigravity-ide",
+            home / ".gemini" / "antigravity-acp",
         ]
         if sys.platform == "win32":
             local_appdata = os.getenv("LOCALAPPDATA")
             if local_appdata:
                 candidates.append(Path(local_appdata) / "antigravity-cli")
                 candidates.append(Path(local_appdata) / "antigravity")
+                candidates.append(Path(local_appdata) / "antigravity-ide")
+                candidates.append(Path(local_appdata) / "antigravity-acp")
             appdata = os.getenv("APPDATA")
             if appdata:
                 candidates.append(Path(appdata) / "antigravity-cli")
                 candidates.append(Path(appdata) / "antigravity")
+                candidates.append(Path(appdata) / "antigravity-ide")
+                candidates.append(Path(appdata) / "antigravity-acp")
         existing = [str(d) for d in candidates if d.is_dir()]
         return existing or [str(c) for c in candidates[:2]]
 
@@ -108,9 +115,10 @@ class AgyBridge:
         that Antigravity auto-titles the session with [API] in IDE and CLI history.
         """
         prefix = self.settings.api_session_prefix
-        if not conversation_id:
-            if prefix and not prompt.startswith(prefix.strip()):
-                formatted = f"{prefix}{prompt}"
+        if not conversation_id and prefix:
+            prefix_clean = prefix.strip()
+            if prefix_clean and not prompt.startswith(prefix_clean):
+                formatted = f"{prefix_clean} {prompt}"
                 logger.debug("[Bridge] Injected session prefix into new conversation prompt.")
                 return formatted
         return prompt
@@ -150,8 +158,14 @@ class AgyBridge:
                         row = c.fetchone()
                         if row:
                             title = (row[0] or "").strip()
-                            if title and not title.startswith(prefix.strip()):
+                            if not title:
+                                new_title = f"{prefix_clean}API Session"
+                            elif not title.startswith(prefix.strip()):
                                 new_title = f"{prefix_clean}{title}".strip()
+                            else:
+                                new_title = None
+
+                            if new_title:
                                 c.execute(
                                     "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?",
                                     (new_title, conversation_id),
@@ -191,11 +205,15 @@ class AgyBridge:
                             cache_data = json.load(f)
                         if conversation_id in cache_data and "summary" in cache_data[conversation_id]:
                             t = (cache_data[conversation_id]["summary"].get("Title") or "").strip()
-                            if t and not t.startswith(prefix.strip()):
+                            if not t:
+                                cache_data[conversation_id]["summary"]["Title"] = f"{prefix_clean}API Session"
+                                updated = True
+                            elif not t.startswith(prefix.strip()):
                                 cache_data[conversation_id]["summary"]["Title"] = f"{prefix_clean}{t}"
+                                updated = True
+                            if updated:
                                 with open(cache_path, "w", encoding="utf-8") as f:
                                     json.dump(cache_data, f, indent=2)
-                                updated = True
                                 logger.info("[Bridge] Patched cache metadata for %s", conversation_id)
                     except Exception as exc:
                         logger.debug("[Bridge] Error updating cache %s: %s", cache_path, exc)
@@ -234,7 +252,7 @@ class AgyBridge:
                     t = (title or "").strip()
                     if not t.startswith(prefix.strip()):
                         clean_title = re.sub(r"^(api\s+|api\s*:\s*)", "", t, flags=re.IGNORECASE).strip()
-                        new_title = f"{prefix_clean}{clean_title}" if clean_title else f"{prefix_clean}{t}"
+                        new_title = f"{prefix_clean}{clean_title}".strip() if clean_title else f"{prefix_clean}API Session"
                         c.execute("UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", (new_title, cid))
                         total_patched += 1
 
@@ -265,21 +283,23 @@ class AgyBridge:
     ) -> Dict[str, Any]:
         """
         Garbage Collector: Safely delete temporary conversations and free disk/database storage.
-        By default (only_api=True), strictly targets sessions with [API] prefix
-        or workspace in antigravity-api, safeguarding personal user conversations.
+        By default (only_api=True), strictly targets sessions with [API] prefix,
+        sessions tracked by API bridge, or workspace in antigravity-api, safeguarding personal user conversations.
         """
         import glob
         import shutil
 
         gemini_dirs = self._get_gemini_dirs()
 
-        targets_to_delete: List[Dict[str, str]] = []
+        targets_dict: Dict[str, Dict[str, str]] = {}
 
-        # Identify target conversations from the primary summaries database
-        primary_db = os.path.join(gemini_dirs[0], "conversation_summaries.db")
-        if os.path.exists(primary_db):
+        # Scan ALL discovered gemini storage roots for matching conversations
+        for base_dir in gemini_dirs:
+            db_path = os.path.join(base_dir, "conversation_summaries.db")
+            if not os.path.exists(db_path):
+                continue
             try:
-                conn = sqlite3.connect(primary_db, timeout=5.0)
+                conn = sqlite3.connect(db_path, timeout=5.0)
                 c = conn.cursor()
                 if conversation_id:
                     c.execute(
@@ -296,19 +316,22 @@ class AgyBridge:
                         (title and title.startswith("[API]"))
                         or (preview and preview.startswith("[API]"))
                         or (uris and "antigravity-api" in uris)
+                        or (cid in self._api_conversation_ids)
                     )
                     if only_api and not is_api:
                         logger.warning("[Bridge] Skipping non-API conversation %s during cleanup for safety", cid)
                         continue
-                    targets_to_delete.append({"id": cid, "title": title or cid})
+                    if cid not in targets_dict:
+                        targets_dict[cid] = {"id": cid, "title": title or cid}
                 conn.close()
             except Exception as exc:
-                logger.error("[Bridge] Error querying conversation_summaries for cleanup: %s", exc)
+                logger.error("[Bridge] Error querying conversation_summaries in %s: %s", db_path, exc)
 
         # Allow target deletion if explicit conversation_id was not yet in summaries table
-        if conversation_id and not targets_to_delete and not only_api:
-            targets_to_delete.append({"id": conversation_id, "title": conversation_id})
+        if conversation_id and not targets_dict and not only_api:
+            targets_dict[conversation_id] = {"id": conversation_id, "title": conversation_id}
 
+        targets_to_delete = list(targets_dict.values())
         deleted_records: List[Dict[str, str]] = []
 
         # Perform deletion across all discovered storage roots
@@ -318,13 +341,20 @@ class AgyBridge:
                 if not os.path.isdir(base_dir):
                     continue
 
-                # Remove from SQLite conversation_summaries
+                # Remove from SQLite conversation_summaries and conversations_fts
                 db_path = os.path.join(base_dir, "conversation_summaries.db")
                 if os.path.exists(db_path):
                     try:
                         conn = sqlite3.connect(db_path, timeout=5.0)
                         c = conn.cursor()
                         c.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (cid,))
+                        # Remove from virtual full-text search table if present
+                        c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='conversations_fts'")
+                        if c.fetchone():
+                            try:
+                                c.execute("DELETE FROM conversations_fts WHERE conversation_id = ?", (cid,))
+                            except Exception:
+                                pass
                         conn.commit()
                         conn.close()
                     except Exception as exc:
@@ -353,15 +383,6 @@ class AgyBridge:
                     except Exception as exc:
                         logger.debug("[Bridge] Error removing %s from cache json: %s", cid, exc)
 
-                # Remove stale proto cache file to force agy to rebuild cleanly
-                for pb_name in ("jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb"):
-                    pb_path = os.path.join(base_dir, pb_name)
-                    if os.path.exists(pb_path):
-                        try:
-                            os.remove(pb_path)
-                        except Exception:
-                            pass
-
                 # Filter out deleted ID from history.jsonl
                 hist_path = os.path.join(base_dir, "history.jsonl")
                 if os.path.exists(hist_path):
@@ -376,7 +397,20 @@ class AgyBridge:
                         logger.debug("[Bridge] Error filtering history.jsonl: %s", exc)
 
             deleted_records.append(item)
+            self._api_conversation_ids.discard(cid)
             logger.info("[Bridge] Cleaned up conversation %s ('%s')", cid, item["title"])
+
+        # Crucial: Purge protobuf caches across all discovered roots so agy UI never displays ghost items
+        for base_dir in gemini_dirs:
+            if not os.path.isdir(base_dir):
+                continue
+            for pb_name in ("jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb", "conversation_summaries_proto.pb"):
+                pb_path = os.path.join(base_dir, pb_name)
+                if os.path.exists(pb_path):
+                    try:
+                        os.remove(pb_path)
+                    except Exception:
+                        pass
 
         return {
             "status": "ok",
@@ -447,6 +481,9 @@ class AgyBridge:
         """
         effective_prompt = self._format_prompt(prompt, conversation_id)
         captured_conv_id = conversation_id
+        if conversation_id:
+            self._api_conversation_ids.add(conversation_id)
+
         cmd = self._build_command(
             prompt=effective_prompt,
             conversation_id=conversation_id,
@@ -484,6 +521,7 @@ class AgyBridge:
                         init_cid = event.get("conversation_id")
                         if init_cid:
                             captured_conv_id = init_cid
+                            self._api_conversation_ids.add(init_cid)
                     yield event
                 except json.JSONDecodeError:
                     logger.warning("[Bridge] Unparseable line from agy: %s", raw_line[:200])

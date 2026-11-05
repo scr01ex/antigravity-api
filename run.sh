@@ -9,17 +9,15 @@ LOG_FILE="$DIR/api.log"
 VENV_DIR="$DIR/.venv"
 VENV_PYTHON="$VENV_DIR/bin/python"
 
-# Default configuration
-HOST="127.0.0.1"
-PORT="8000"
-
-# Read host and port from .env if present
+# Read host and port from .env if present and not set by environment
 if [ -f "$DIR/.env" ]; then
     ENV_HOST=$(grep -E '^HOST=' "$DIR/.env" | cut -d '=' -f2- | tr -d ' "')
     ENV_PORT=$(grep -E '^PORT=' "$DIR/.env" | cut -d '=' -f2- | tr -d ' "')
-    [ -n "$ENV_HOST" ] && HOST="$ENV_HOST"
-    [ -n "$ENV_PORT" ] && PORT="$ENV_PORT"
+    [ -z "$HOST" ] && [ -n "$ENV_HOST" ] && HOST="$ENV_HOST"
+    [ -z "$PORT" ] && [ -n "$ENV_PORT" ] && PORT="$ENV_PORT"
 fi
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8000}"
 
 ensure_venv() {
     if [ ! -f "$VENV_PYTHON" ]; then
@@ -168,9 +166,24 @@ case "$1" in
 
     cleanup)
         echo "[INFO] Triggering Garbage Collection to clean API temporary sessions..."
-        curl -s -X POST "http://$HOST:$PORT/v1/cleanup" \
-          -H "Content-Type: application/json" \
-          -d '{"only_api": true}' | python3 -m json.tool || echo "[ERROR] Failed to call cleanup"
+        ensure_venv
+        if curl -s -f -o /dev/null -m 2 "http://$HOST:$PORT/health"; then
+            RESPONSE=$(curl -s -X POST "http://$HOST:$PORT/v1/cleanup" \
+              -H "Content-Type: application/json" \
+              -d '{"only_api": true}')
+            echo "$RESPONSE" | python3 -m json.tool 2>/dev/null || echo "$RESPONSE"
+        else
+            echo "[INFO] API server is offline on http://$HOST:$PORT. Performing direct cleanup via Python..."
+            "$VENV_PYTHON" -c "
+import asyncio
+from app.bridge import bridge
+
+res = asyncio.run(bridge.cleanup_conversations(only_api=True))
+print(f\"[OK] Deleted {res['deleted_count']} temporary API sessions.\")
+for c in res['deleted_conversations']:
+    print(f\"  - {c['id']}: {c['title']}\")
+"
+        fi
         ;;
 
     *)

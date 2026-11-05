@@ -1,5 +1,6 @@
+import os
 from typing import AsyncGenerator
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.bridge import bridge
@@ -7,6 +8,16 @@ from app.models import AgentRunRequest
 from app.utils.sse import format_sse
 
 router = APIRouter(prefix="/v1/agent", tags=["Native Antigravity Agent"])
+
+
+def _validate_agent_request(request: AgentRunRequest) -> None:
+    if not request.prompt or not request.prompt.strip():
+        raise HTTPException(status_code=400, detail="prompt cannot be empty")
+    if request.cwd and not os.path.isdir(request.cwd):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Working directory does not exist or is not a directory: {request.cwd}",
+        )
 
 
 async def _sse_event_generator(request: AgentRunRequest) -> AsyncGenerator[str, None]:
@@ -30,6 +41,7 @@ async def run_agent(request: AgentRunRequest):
     Exposes full agent capabilities including modes (accept-edits, auto, plan),
     custom cwd, and reasoning effort levels.
     """
+    _validate_agent_request(request)
     if request.stream:
         return StreamingResponse(
             _sse_event_generator(request),
@@ -89,6 +101,7 @@ async def stream_agent(request: AgentRunRequest):
     """
     Direct SSE stream of all raw Antigravity agent events (init, step_update, result).
     """
+    _validate_agent_request(request)
     return StreamingResponse(
         _sse_event_generator(request),
         media_type="text/event-stream",
