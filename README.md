@@ -58,7 +58,7 @@ It provides an OpenAI-compatible HTTP interface along with native Antigravity ag
 - **Garbage Collection Endpoint**: Dedicated `/v1/cleanup` endpoint to purge temporary `[API]` test sessions and free disk and database storage while strictly protecting user personal dialogues.
 - **Rotator Detection**: Automatically probes `http://127.0.0.1:8888` on startup and per-request; injects `CLOUD_CODE_URL` into `agy` subprocesses when active.
 - **Process Safety**: Gracefully terminates orphaned `agy` child processes (`SIGTERM`/`SIGKILL` on Unix, `taskkill /F /T` on Windows) if a client disconnects mid-stream.
-- **Model-Effort Conflict Resolution**: Automatically adjusts model identifiers when reasoning efforts are specified (e.g. mapping `gemini-3.8-flash-high` + `effort: low` to `gemini-3.8-flash-low`).
+- **Model-Effort Conflict Resolution**: Automatically resolves suffixed model IDs and reasoning efforts (`low`, `medium`, `high`, `xhigh`, `max`) — e.g. mapping `gemini-4-neon-xhigh` + `effort: low` to `gemini-4-neon-low`, `gemini-4-hydrogen-high` + `effort: xhigh` to `gemini-4-hydrogen-xhigh`, and safely omitting `--effort` for fixed-budget Orchestrator models (`gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator-g1-pro`).
 
 ---
 
@@ -157,7 +157,7 @@ Settings can be customized via the `.env` file in the project root:
 | `AGY_PATH` | `agy` | Path or executable name for the Antigravity CLI binary |
 | `ROTATOR_URL` | `http://127.0.0.1:8888` | Upstream rotator address (leave empty to disable) |
 | `SAFE_MODE` | `true` | `true` enforces `--sandbox`; `false` enables `--dangerously-skip-permissions` |
-| `DEFAULT_MODEL` | `gemini-3.8-flash-high` | Fallback model if not requested by client |
+| `DEFAULT_MODEL` | `gemini-4-hydrogen-high` | Fallback model if not requested by client |
 | `API_SESSION_PREFIX` | `[API] ` | Prefix added to first prompt turn for session titling |
 | `LOG_FILE` | `api.log` | Rotating log file path |
 | `LOG_MAX_BYTES` | `5242880` | Maximum log size before rotation (5 MB) |
@@ -181,27 +181,34 @@ Example response:
   "rotator_online": true,
   "rotator_url": "http://127.0.0.1:8888",
   "safe_mode": true,
-  "default_model": "gemini-3.8-flash-high"
+  "default_model": "gemini-4-hydrogen-high"
 }
 ```
 
 ### 2. Available Models Catalog
 
 ```bash
+# Cached model list (auto-loaded from `agy models` on startup)
 curl -s http://127.0.0.1:8000/v1/models
+
+# Force refresh from `agy models` without restarting the server
+curl -s "http://127.0.0.1:8000/v1/models?refresh=true"
 ```
 
-Example response:
+Example response (excerpt):
 ```json
 {
   "object": "list",
   "data": [
-    {"id": "gemini-3.8-flash-high", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
-    {"id": "gemini-3.8-flash-medium", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
-    {"id": "gemini-3.8-flash-low", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
-    {"id": "claude-sonnet-4-6", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
-    {"id": "claude-opus-4-6-thinking", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
-    {"id": "gpt-oss-120b-medium", "object": "model", "created": 1793780000, "owned_by": "antigravity"}
+    {"id": "gemini-4-neon-high", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
+    {"id": "gemini-4-neon-xhigh", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
+    {"id": "gemini-4-hydrogen-high", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
+    {"id": "gemini-4-hydrogen-xhigh", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
+    {"id": "gemini-pro-orchestrator-neon", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
+    {"id": "gemini-pro-orchestrator-g1-pro", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
+    {"id": "claude-opus-5-5-high", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
+    {"id": "claude-sonnet-5-5-high", "object": "model", "created": 1793780000, "owned_by": "antigravity"},
+    {"id": "gemini-3.8-flash-high", "object": "model", "created": 1793780000, "owned_by": "antigravity"}
   ]
 }
 ```
@@ -212,7 +219,7 @@ Example response:
 curl -N http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-3.8-flash-low",
+    "model": "gemini-4-hydrogen-low",
     "stream": true,
     "messages": [
       {"role": "user", "content": "Count from 1 to 5."}
@@ -222,11 +229,11 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 Output:
 ```
-data: {"id": "chatcmpl-...", "object": "chat.completion.chunk", "created": ..., "model": "gemini-3.8-flash-low", "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": null}]}
+data: {"id": "chatcmpl-...", "object": "chat.completion.chunk", "created": ..., "model": "gemini-4-hydrogen-low", "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": null}]}
 
-data: {"id": "chatcmpl-...", "object": "chat.completion.chunk", "created": ..., "model": "gemini-3.8-flash-low", "choices": [{"index": 0, "delta": {"content": "1, 2, 3, 4, 5"}, "finish_reason": null}]}
+data: {"id": "chatcmpl-...", "object": "chat.completion.chunk", "created": ..., "model": "gemini-4-hydrogen-low", "choices": [{"index": 0, "delta": {"content": "1, 2, 3, 4, 5"}, "finish_reason": null}]}
 
-data: {"id": "chatcmpl-...", "object": "chat.completion.chunk", "created": ..., "model": "gemini-3.8-flash-low", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 11344, "completion_tokens": 8, "total_tokens": 11352}}
+data: {"id": "chatcmpl-...", "object": "chat.completion.chunk", "created": ..., "model": "gemini-4-hydrogen-low", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 11344, "completion_tokens": 8, "total_tokens": 11352}}
 
 data: [DONE]
 ```
@@ -293,7 +300,7 @@ client = OpenAI(
 
 # Streaming completion
 stream = client.chat.completions.create(
-    model="gemini-3.8-flash-high",
+    model="gemini-4-hydrogen-high",
     messages=[{"role": "user", "content": "Count from 1 to 5."}],
     stream=True,
 )
@@ -310,7 +317,7 @@ Configure your IDE extension with the following settings:
 - **Provider**: OpenAI Compatible
 - **Base URL**: `http://127.0.0.1:8000/v1`
 - **API Key**: `any-string`
-- **Model**: `gemini-3.8-flash-high`
+- **Model**: `gemini-4-hydrogen-high` (or `gemini-4-neon-high` / `gemini-4-neon-xhigh` / `gemini-pro-orchestrator-neon`)
 
 ---
 

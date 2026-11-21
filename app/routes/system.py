@@ -30,9 +30,9 @@ async def health_check():
 
 
 @router.get("/v1/models", response_model=ModelListResponse)
-async def list_models():
+async def list_models(refresh: bool = False):
     """OpenAI-compatible models catalog supported by Antigravity."""
-    raw_models = await bridge.list_models()
+    raw_models = await bridge.list_models(force_refresh=refresh)
     model_cards = [
         ModelCard(
             id=m["id"],

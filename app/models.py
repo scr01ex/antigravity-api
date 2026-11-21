@@ -19,8 +19,12 @@ class ChatMessage(BaseModel):
 class ChatCompletionRequest(BaseModel):
     model: Optional[str] = Field(
         default=None,
-        description="Model ID to use for completion (e.g. gemini-3.8-flash-high)",
-        examples=["gemini-3.8-flash-high"],
+        description=(
+            "Model ID to use for completion "
+            "(e.g. gemini-4-hydrogen-high, gemini-4-neon-high, gemini-4-neon-xhigh, "
+            "gemini-pro-orchestrator-neon)"
+        ),
+        examples=["gemini-4-hydrogen-high"],
     )
     messages: List[ChatMessage] = Field(
         ...,
@@ -40,7 +44,11 @@ class ChatCompletionRequest(BaseModel):
     )
     effort: Optional[Literal["low", "medium", "high", "xhigh", "max"]] = Field(
         default=None,
-        description="Reasoning effort (low, medium, high, xhigh, max)",
+        description=(
+            "Reasoning effort (low, medium, high, xhigh, max). "
+            "xhigh is available on models such as Gemini 4 Neon and Gemini 4 Hydrogen; "
+            "ignored for fixed-budget Orchestrator models."
+        ),
         examples=["high"],
     )
     cwd: Optional[str] = Field(
@@ -74,8 +82,11 @@ class AgentRunRequest(BaseModel):
     )
     model: Optional[str] = Field(
         default=None,
-        description="Target model ID",
-        examples=["gemini-3.8-flash-high"],
+        description=(
+            "Target model ID "
+            "(e.g. gemini-4-hydrogen-high, gemini-4-neon-xhigh, gemini-pro-orchestrator-neon)"
+        ),
+        examples=["gemini-4-hydrogen-high"],
     )
     mode: Optional[Literal["accept-edits", "auto", "plan"]] = Field(
         default=None,
@@ -84,7 +95,10 @@ class AgentRunRequest(BaseModel):
     )
     effort: Optional[Literal["low", "medium", "high", "xhigh", "max"]] = Field(
         default=None,
-        description="Reasoning effort: low, medium, high, xhigh, max",
+        description=(
+            "Reasoning effort: low, medium, high, xhigh, max "
+            "(xhigh on Neon/Hydrogen; ignored for fixed-budget Orchestrator models)"
+        ),
         examples=["high"],
     )
     cwd: Optional[str] = Field(

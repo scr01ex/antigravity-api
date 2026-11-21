@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 from app.config import Settings, get_settings, is_rotator_alive
 from app.utils.sse import format_openai_chunk, format_openai_done
@@ -24,6 +24,36 @@ class AgyBridge:
     Handles process isolation, NDJSON parsing, SSE streaming, rotator injection, and session titling.
     Cross-platform compatible with Windows, macOS, and Linux.
     """
+
+    EFFORT_SUFFIX_RE = re.compile(r"-(xhigh|high|medium|low|max)$")
+    ORCHESTRATOR_MODEL_RE = re.compile(r"(?:^|-)orchestrator(?:$|-|\s|\()", re.IGNORECASE)
+    ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+    FALLBACK_MODELS: List[Dict[str, str]] = [
+        {"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+        {"id": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)"},
+        {"id": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)"},
+        {"id": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+        {"id": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"},
+        {"id": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen (XHigh)"},
+        {"id": "gemini-4-hydrogen-medium", "name": "Gemini 4 Hydrogen (Medium)"},
+        {"id": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
+        {"id": "gemini-4-argon-high", "name": "Gemini 4 Argon (High)"},
+        {"id": "gemini-4-argon-medium", "name": "Gemini 4 Argon (Medium)"},
+        {"id": "gemini-4-argon-low", "name": "Gemini 4 Argon (Low)"},
+        {"id": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+        {"id": "gemini-pro-orchestrator-g1-pro", "name": "Orchestrator (Argon)"},
+        {"id": "gemini-3.8-flash-high", "name": "Gemini 3.8 Flash (High)"},
+        {"id": "gemini-3.8-flash-medium", "name": "Gemini 3.8 Flash (Medium)"},
+        {"id": "gemini-3.8-flash-low", "name": "Gemini 3.8 Flash (Low)"},
+        {"id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"},
+        {"id": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)"},
+        {"id": "claude-opus-5-5-low", "name": "Claude Opus 5.5 (Low)"},
+        {"id": "claude-sonnet-5-5-high", "name": "Claude Sonnet 5.5 (High)"},
+        {"id": "claude-sonnet-5-5-medium", "name": "Claude Sonnet 5.5 (Medium)"},
+        {"id": "claude-sonnet-5-5-low", "name": "Claude Sonnet 5.5 (Low)"},
+        {"id": "gpt-oss-120b-medium", "name": "GPT-OSS 120B (Medium)"},
+    ]
 
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or get_settings()
@@ -419,6 +449,61 @@ class AgyBridge:
         }
 
 
+    @classmethod
+    def _is_orchestrator_model(cls, model_id: str) -> bool:
+        return bool(cls.ORCHESTRATOR_MODEL_RE.search(model_id))
+
+    def _resolve_model_and_effort(
+        self,
+        model: Optional[str],
+        effort: Optional[str],
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Resolve model identifier and reasoning effort into a conflict-free pair for agy CLI.
+        - Drops --effort for fixed-budget Orchestrator models (agy rejects --effort on them).
+        - Rewrites suffixed model IDs (-low, -medium, -high, -xhigh, -max) when effort is specified:
+          * Matching suffix drops the redundant --effort flag.
+          * Known valid target variant (or unknown/custom model family) maps to `<base>-<effort>`.
+          * Known model family without `<base>-<effort>` (e.g. gemini-4-argon + xhigh,
+            gemini-4-neon + max, gpt-oss-120b + high) passes `<base>` + `--effort` so agy
+            validates against live server capabilities and reports supported levels cleanly.
+        """
+        target_model = model or self.settings.default_model
+        if not target_model or not effort:
+            return target_model, effort
+
+        if self._is_orchestrator_model(target_model):
+            logger.warning(
+                "[Bridge] Ignoring effort='%s' for fixed-budget Orchestrator model '%s'",
+                effort,
+                target_model,
+            )
+            return target_model, None
+
+        match = self.EFFORT_SUFFIX_RE.search(target_model)
+        if not match:
+            return target_model, effort
+
+        base_name = target_model[: match.start()]
+        embedded_effort = match.group(1)
+        if effort == embedded_effort:
+            return target_model, None
+
+        candidate = f"{base_name}-{effort}"
+        known_ids = {
+            m["id"]
+            for m in (self._cached_models if self._cached_models is not None else self.FALLBACK_MODELS)
+        }
+        family_known = (
+            target_model in known_ids
+            or any(mid.startswith(f"{base_name}-") for mid in known_ids)
+        )
+
+        if family_known and candidate not in known_ids:
+            return base_name, effort
+
+        return candidate, None
+
     def _build_command(
         self,
         prompt: str,
@@ -436,14 +521,8 @@ class AgyBridge:
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
 
-        target_model = model or self.settings.default_model
+        target_model, effort = self._resolve_model_and_effort(model, effort)
         if target_model:
-            # If target model already has effort encoded (e.g. gemini-3.8-flash-high)
-            # and effort parameter is passed, resolve to appropriate model variant or avoid conflict
-            if effort and ("-high" in target_model or "-medium" in target_model or "-low" in target_model):
-                base_name = re.sub(r"-(high|medium|low)$", "", target_model)
-                target_model = f"{base_name}-{effort}"
-                effort = None  # effort is now embedded in the model ID
             cmd.extend(["--model", target_model])
 
         if mode:
@@ -501,6 +580,7 @@ class AgyBridge:
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=50 * 1024 * 1024,
             cwd=work_dir,
             env=env,
         )
@@ -581,7 +661,8 @@ class AgyBridge:
         Ends with data: [DONE] block.
         """
         chat_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-        effective_model = model or self.settings.default_model
+        resolved_model, _ = self._resolve_model_and_effort(model, effort)
+        effective_model = resolved_model or self.settings.default_model
         created_time = int(time.time())
 
         # Yield an initial empty chunk to confirm stream establishment immediately
@@ -667,7 +748,8 @@ class AgyBridge:
         Execute agy and collect full response synchronously.
         """
         chat_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-        effective_model = model or self.settings.default_model
+        resolved_model, _ = self._resolve_model_and_effort(model, effort)
+        effective_model = resolved_model or self.settings.default_model
         created_time = int(time.time())
 
         full_content = ""
@@ -725,21 +807,13 @@ class AgyBridge:
             "usage": usage,
         }
 
-    async def list_models(self) -> List[Dict[str, Any]]:
+    async def list_models(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """
         Query available models from agy CLI or return cached model list.
+        Falls back to FALLBACK_MODELS on CLI failure without permanently pinning stale cache.
         """
-        if self._cached_models:
+        if self._cached_models and not force_refresh:
             return self._cached_models
-
-        fallback_models = [
-            {"id": "gemini-3.8-flash-high", "name": "Gemini 3.8 Flash (High)"},
-            {"id": "gemini-3.8-flash-medium", "name": "Gemini 3.8 Flash (Medium)"},
-            {"id": "gemini-3.8-flash-low", "name": "Gemini 3.8 Flash (Low)"},
-            {"id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6 (Thinking)"},
-            {"id": "claude-opus-4-6-thinking", "name": "Claude Opus 4.6 (Thinking)"},
-            {"id": "gpt-oss-120b-medium", "name": "GPT-OSS 120B (Medium)"},
-        ]
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -750,11 +824,12 @@ class AgyBridge:
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
             if proc.returncode == 0:
-                lines = stdout.decode("utf-8").splitlines()
+                lines = stdout.decode("utf-8", errors="replace").splitlines()
                 parsed = []
                 for line in lines:
-                    # Clean terminal spinner characters and extra whitespace
-                    cleaned = re.sub(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+", "", line).strip()
+                    # Clean ANSI escape codes, terminal spinner characters, and extra whitespace
+                    cleaned = self.ANSI_ESCAPE_RE.sub("", line)
+                    cleaned = re.sub(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+", "", cleaned).strip()
                     if not cleaned or "Fetching available models" in cleaned:
                         continue
                     parts = cleaned.split(maxsplit=1)
@@ -768,8 +843,7 @@ class AgyBridge:
         except Exception as exc:
             logger.warning("[Bridge] Failed to fetch models via agy CLI: %s. Using fallback.", exc)
 
-        self._cached_models = fallback_models
-        return fallback_models
+        return [dict(m) for m in self.FALLBACK_MODELS]
 
 
 bridge = AgyBridge()

@@ -18,6 +18,7 @@ htmlcov/
 
 # Logs and PIDs
 *.log
+*.log.*
 *.pid
 .api.pid
 

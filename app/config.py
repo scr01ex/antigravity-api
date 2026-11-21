@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     agy_path: str = "agy"
     rotator_url: Optional[str] = "http://127.0.0.1:8888"
     safe_mode: bool = True
-    default_model: str = "gemini-3.8-flash-high"
+    default_model: str = "gemini-4-hydrogen-high"
     api_session_prefix: str = "[API] "
 
     # Logging settings (matches rotator: 5MB limit, 2 backups)

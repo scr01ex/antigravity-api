@@ -45,6 +45,13 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.debug(" Session title normalization error: %s", exc)
 
+    # Warm up live model catalog from agy CLI so model/effort resolution uses current capabilities
+    try:
+        models = await bridge.list_models(force_refresh=True)
+        logger.info(" Loaded %d available models from Antigravity catalog", len(models))
+    except Exception as exc:
+        logger.debug(" Model catalog warm-up error: %s", exc)
+
     logger.info("==================================================")
     yield
     logger.info("Antigravity API Bridge stopped.")
