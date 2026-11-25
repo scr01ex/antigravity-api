@@ -18,6 +18,12 @@ class Settings(BaseSettings):
     default_model: str = "gemini-4-hydrogen-high"
     api_session_prefix: str = "[API] "
 
+    # Direct multimodal / vision path via antigravity-rotator (no agy subprocess)
+    direct_vision_enabled: bool = True
+    direct_vision_model: str = "gemini-4-hydrogen-sonar"
+    direct_vision_timeout: float = 120.0
+    direct_vision_max_image_mb: float = 20.0
+
     # Logging settings (matches rotator: 5MB limit, 2 backups)
     log_file: str = "api.log"
     log_max_bytes: int = 5 * 1024 * 1024

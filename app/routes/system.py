@@ -26,6 +26,8 @@ async def health_check():
         rotator_url=settings.rotator_url,
         safe_mode=settings.safe_mode,
         default_model=settings.default_model,
+        direct_vision_enabled=settings.direct_vision_enabled,
+        direct_vision_model=settings.direct_vision_model,
     )
 
 

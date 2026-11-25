@@ -59,8 +59,17 @@ class ChatCompletionRequest(BaseModel):
     dangerously_skip_permissions: Optional[bool] = Field(
         default=None, description="Override permission prompts"
     )
+    direct: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Execution path override: true forces fast direct HTTP proxy through antigravity-rotator "
+            "(no agy subprocess), false forces agy CLI bridge, null auto-selects direct mode for "
+            "multimodal/image requests and agy CLI for text-only requests."
+        ),
+        examples=[None],
+    )
 
-    # Extra OpenAI compatibility fields (ignored safely if passed by clients)
+    # Extra OpenAI compatibility fields (passed to direct mode where supported)
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     max_tokens: Optional[int] = None
@@ -131,6 +140,8 @@ class HealthResponse(BaseModel):
     rotator_url: Optional[str] = None
     safe_mode: bool
     default_model: str
+    direct_vision_enabled: bool = True
+    direct_vision_model: str = "gemini-4-hydrogen-sonar"
 
 
 class CleanupRequest(BaseModel):

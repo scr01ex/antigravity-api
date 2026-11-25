@@ -1,12 +1,21 @@
+import logging
 import os
 from typing import Optional
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from app import config as app_config
 from app.bridge import bridge
 from app.models import ChatCompletionRequest
+from app.vision import (
+    DirectVisionError,
+    direct_client,
+    extract_text_from_content,
+    messages_contain_media,
+)
 
 router = APIRouter(prefix="/v1", tags=["OpenAI Chat"])
+logger = logging.getLogger("antigravity.chat")
 
 
 def _extract_prompt(request: ChatCompletionRequest, conversation_id: Optional[str]) -> str:
@@ -21,16 +30,16 @@ def _extract_prompt(request: ChatCompletionRequest, conversation_id: Optional[st
     if conversation_id:
         # Conversation already has context on agy side; take the last message
         last_msg = request.messages[-1]
-        return last_msg.content if isinstance(last_msg.content, str) else str(last_msg.content)
+        return extract_text_from_content(last_msg.content)
 
     if len(request.messages) == 1:
         msg = request.messages[0]
-        return msg.content if isinstance(msg.content, str) else str(msg.content)
+        return extract_text_from_content(msg.content)
 
     # Multi-message client history without established conversation_id
     parts = []
     for msg in request.messages:
-        content_str = msg.content if isinstance(msg.content, str) else str(msg.content)
+        content_str = extract_text_from_content(msg.content)
         if msg.role == "system":
             parts.append(f"[System Instruction]:\n{content_str}")
         elif msg.role == "assistant":
@@ -44,12 +53,77 @@ def _extract_prompt(request: ChatCompletionRequest, conversation_id: Optional[st
 async def chat_completions(
     request: ChatCompletionRequest,
     x_conversation_id: Optional[str] = Header(None, alias="X-Conversation-Id"),
+    x_direct_mode: Optional[bool] = Header(None, alias="X-Direct-Mode"),
 ):
     """
     OpenAI-compatible /v1/chat/completions endpoint.
-    Supports both streaming (SSE) and synchronous responses, conversation continuation,
-    and automatic [API] prefix tagging on first turn.
+    Supports streaming (SSE) and synchronous responses, OpenAI Vision (image_url / base64
+    via fast direct rotator path) and conversation continuation.
     """
+    if not request.messages:
+        raise HTTPException(status_code=400, detail="messages list cannot be empty")
+
+    settings = app_config.get_settings()
+    has_media = messages_contain_media(request.messages)
+    direct_override = request.direct if request.direct is not None else x_direct_mode
+
+    if has_media:
+        if direct_override is False or not settings.direct_vision_enabled:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Multimodal/image messages require direct vision mode "
+                    "(DIRECT_VISION_ENABLED=true and direct!=false)."
+                ),
+            )
+        use_direct = True
+    else:
+        use_direct = bool(direct_override is True)
+
+    if use_direct:
+        conversation_id = request.conversation_id or x_conversation_id
+        if conversation_id:
+            logger.debug(
+                "[Chat] Direct mode is stateless and uses OpenAI messages history; ignoring conversation_id=%s",
+                conversation_id,
+            )
+        try:
+            prepared = await direct_client.prepare_request(
+                messages=request.messages,
+                model=request.model,
+                effort=request.effort,
+                temperature=request.temperature,
+                top_p=request.top_p,
+                max_tokens=request.max_tokens,
+            )
+        except DirectVisionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        direct_headers = {
+            "X-Direct-Mode": "true",
+            "X-Resolved-Model": prepared.upstream_model,
+        }
+
+        if request.stream:
+            return StreamingResponse(
+                direct_client.stream_openai_chunks(prepared),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                    "Access-Control-Allow-Origin": "*",
+                    **direct_headers,
+                },
+            )
+
+        try:
+            result = await direct_client.run_sync(prepared)
+        except DirectVisionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        return JSONResponse(content=result, headers=direct_headers)
+
     if request.cwd and not os.path.isdir(request.cwd):
         raise HTTPException(
             status_code=400,

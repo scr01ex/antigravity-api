@@ -29,7 +29,14 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     logger.info("==================================================")
     logger.info(" Antigravity API Bridge v%s starting...", __version__)
-    logger.info(" Host: %s:%d | Safe Mode: %s", settings.host, settings.port, settings.safe_mode)
+    logger.info(
+        " Host: %s:%d | Safe Mode: %s | Direct Vision: %s (%s)",
+        settings.host,
+        settings.port,
+        settings.safe_mode,
+        settings.direct_vision_enabled,
+        settings.direct_vision_model,
+    )
 
     rotator_ok = await is_rotator_alive(settings.rotator_url)
     if rotator_ok:
@@ -72,7 +79,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Conversation-Id"],
+    expose_headers=["X-Conversation-Id", "X-Direct-Mode", "X-Resolved-Model"],
 )
 
 app.include_router(system.router)

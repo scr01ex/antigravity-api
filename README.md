@@ -1,8 +1,8 @@
 # Antigravity API Bridge
 
-A streaming API bridge that connects external clients (Cursor, LibreChat, Continue.dev, Telegram bots, web interfaces, and automated scripts) with the local Antigravity CLI (`agy`) engine.
+A streaming API bridge that connects external clients (Cursor, LibreChat, Continue.dev, Telegram bots, web interfaces, and automated scripts) with Google Cloud Code via the local Antigravity CLI (`agy`) engine and `antigravity-rotator`.
 
-It provides an OpenAI-compatible HTTP interface along with native Antigravity agent endpoints, and integrates with the local `antigravity-rotator` (`http://127.0.0.1:8888`) for automatic Google Cloud Code account rotation and quota bypass.
+It provides an OpenAI-compatible HTTP interface along with native Antigravity agent endpoints, supporting two request paths: full `agy` agent sessions with workspace tools, and a direct HTTP/SSE path through `antigravity-rotator` (`http://127.0.0.1:8888`) for plain text and OpenAI Vision requests. Both modes use the local rotator for automatic Google account rotation and quota bypass.
 
 ---
 
@@ -19,18 +19,20 @@ It provides an OpenAI-compatible HTTP interface along with native Antigravity ag
         │   - /v1/models & /health                  │
         │   - /v1/agent/run & /v1/agent/stream      │
         │   - /v1/cleanup (Garbage Collector)       │
+        │   - Direct HTTP/SSE path (Vision & text)  │
         │   - SSE token streaming in real-time      │
         │   - Session tracking & [API] prefixing    │
         │   - Interactive Swagger UI (/docs)        │
-        └───────────────────────────────────────────┘
-                              │
-                              ▼ (Subprocess: agy --output-format stream-json)
-                  (CLOUD_CODE_URL=http://127.0.0.1:8888)
-        ┌───────────────────────────────────────────┐
-        │   Antigravity CLI (agy)                   │
-        └───────────────────────────────────────────┘
-                              │
-                              ▼ (Upstream Calls)
+        └─────────┬─────────────────────────┬───────┘
+                  │                         │
+                  │ (Subprocess: agy)       │ (Direct HTTP / SSE)
+                  │                         │ (Vision / direct: true)
+                  ▼                         │
+        ┌───────────────────┐               │
+        │ Antigravity (agy) │               │
+        └─────────┬─────────┘               │
+                  │                         │
+                  ▼ (CLOUD_CODE_URL=:8888)  ▼
         ┌───────────────────────────────────────────┐
         │   antigravity-rotator (:8888)             │
         │   - HTTP 429 quota interception           │
@@ -49,6 +51,7 @@ It provides an OpenAI-compatible HTTP interface along with native Antigravity ag
 ## Features
 
 - **OpenAI Compatible**: Drop-in replacement for `/v1/chat/completions` and `/v1/models`. Works seamlessly with the official `openai` Python and Node.js SDKs, Cursor, Continue.dev, and LibreChat.
+- **Direct Mode & Vision**: Supports OpenAI multimodal `image_url` requests and lightweight text completions (`"direct": true` or `X-Direct-Mode: true`) routed directly through `antigravity-rotator` without spawning an `agy` subprocess or creating `[API]` history entries.
 - **Interactive Swagger Documentation**: Built-in interactive OpenAPI explorer available at `/docs` (Swagger UI) and `/redoc` (ReDoc) for testing endpoints directly in the browser.
 - **Cross-Platform**: Full native support for macOS, Linux, and Windows with unified control scripts (`run.sh` and `run.bat`).
 - **Low-Latency Streaming**: Token-by-token Server-Sent Events (SSE) streaming matching the OpenAI `chat.completion.chunk` specification.
@@ -158,6 +161,10 @@ Settings can be customized via the `.env` file in the project root:
 | `ROTATOR_URL` | `http://127.0.0.1:8888` | Upstream rotator address (leave empty to disable) |
 | `SAFE_MODE` | `true` | `true` enforces `--sandbox`; `false` enables `--dangerously-skip-permissions` |
 | `DEFAULT_MODEL` | `gemini-4-hydrogen-high` | Fallback model if not requested by client |
+| `DIRECT_VISION_ENABLED` | `true` | Route multimodal requests directly through `antigravity-rotator` |
+| `DIRECT_VISION_MODEL` | `gemini-4-hydrogen-sonar` | Default direct Cloud Code model when an `agy`-only slug is requested |
+| `DIRECT_VISION_TIMEOUT` | `120` | HTTP timeout in seconds for direct upstream requests |
+| `DIRECT_VISION_MAX_IMAGE_MB` | `20` | Maximum allowed decoded image size in MB |
 | `API_SESSION_PREFIX` | `[API] ` | Prefix added to first prompt turn for session titling |
 | `LOG_FILE` | `api.log` | Rotating log file path |
 | `LOG_MAX_BYTES` | `5242880` | Maximum log size before rotation (5 MB) |
@@ -181,7 +188,9 @@ Example response:
   "rotator_online": true,
   "rotator_url": "http://127.0.0.1:8888",
   "safe_mode": true,
-  "default_model": "gemini-4-hydrogen-high"
+  "default_model": "gemini-4-hydrogen-high",
+  "direct_vision_enabled": true,
+  "direct_vision_model": "gemini-4-hydrogen-sonar"
 }
 ```
 
@@ -270,7 +279,38 @@ curl -s http://127.0.0.1:8000/v1/agent/run \
   }'
 ```
 
-### 6. Session Cleanup & Garbage Collection
+### 6. Direct Mode and Vision
+
+`/v1/chat/completions` supports two execution modes: the `agy` CLI agent for workspace tasks and stateful sessions, and a direct HTTP/SSE path through `antigravity-rotator` for stateless text or image requests without `agy` overhead. Image requests route through the direct path automatically; text-only requests can opt in via `"direct": true` or the `X-Direct-Mode: true` header.
+
+```bash
+# Direct text request without spawning agy
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-4-hydrogen-low",
+    "direct": true,
+    "messages": [{"role": "user", "content": "Explain HTTP 429 in one sentence."}]
+  }'
+
+# Direct Vision request with base64 or http(s) image_url
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-4-hydrogen-high",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {"type": "text", "text": "Describe what is shown on this image."},
+          {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64_PNG>"}}
+        ]
+      }
+    ]
+  }'
+```
+
+### 7. Session Cleanup & Garbage Collection
 
 Purge temporary API sessions while preserving personal user conversations:
 
@@ -338,6 +378,7 @@ antigravity-api/
     ├── logging_config.py # Rotating file logger with noise filtering
     ├── main.py           # FastAPI application, CORS & Windows Proactor setup
     ├── bridge.py         # Subprocess manager for agy CLI (streaming & titling)
+    ├── vision.py         # Direct HTTP/SSE multimodal and text client via rotator
     ├── models.py         # Pydantic schemas (OpenAI compatibility & agent types)
     ├── routes/
     │   ├── __init__.py
