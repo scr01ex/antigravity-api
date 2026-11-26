@@ -1,11 +1,13 @@
 import asyncio
 import base64
 import binascii
+import copy
 import json
 import logging
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -18,6 +20,7 @@ from app.models import ChatMessage
 from app.utils.sse import format_openai_chunk, format_openai_done
 
 logger = logging.getLogger("antigravity.vision")
+_REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 
 SUPPORTED_MEDIA_TYPES = {
     "image/png",
@@ -293,6 +296,121 @@ def _extract_non_thought_text(candidate: Dict[str, Any]) -> str:
     return "".join(texts)
 
 
+def _sanitize_gemini_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Convert a standard JSON Schema (e.g. from Pydantic / OpenAI SDK) into a
+    Gemini responseSchema-compatible schema by inlining local $ref/$defs,
+    converting nullable anyOf unions, and removing unsupported meta-keywords.
+    """
+    defs: Dict[str, Any] = {}
+    for key in ("$defs", "definitions"):
+        block = schema.get(key)
+        if isinstance(block, dict):
+            defs.update(block)
+
+    def _walk(node: Any, seen: Tuple[str, ...] = ()) -> Any:
+        if not isinstance(node, dict):
+            return copy.deepcopy(node)
+
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            for prefix in ("#/$defs/", "#/definitions/"):
+                if ref.startswith(prefix):
+                    name = ref[len(prefix) :]
+                    if name in defs and name not in seen:
+                        resolved = _walk(defs[name], seen + (name,))
+                        if isinstance(resolved, dict):
+                            for ek, ev in node.items():
+                                if ek != "$ref" and ek not in resolved:
+                                    resolved[ek] = _walk(ev, seen)
+                        return resolved
+
+        any_of = node.get("anyOf")
+        if isinstance(any_of, list):
+            non_null = [x for x in any_of if not (isinstance(x, dict) and x.get("type") == "null")]
+            has_null = len(non_null) < len(any_of)
+            if has_null and len(non_null) == 1 and isinstance(non_null[0], dict):
+                resolved = _walk(non_null[0], seen)
+                if isinstance(resolved, dict):
+                    resolved["nullable"] = True
+                    for ek in ("title", "description"):
+                        if ek in node and ek not in resolved:
+                            resolved[ek] = node[ek]
+                    return resolved
+
+        out: Dict[str, Any] = {}
+        for k, v in node.items():
+            if k in ("$defs", "definitions", "$schema", "$id", "default"):
+                continue
+            if k == "properties" and isinstance(v, dict):
+                out[k] = {pk: _walk(pv, seen) for pk, pv in v.items()}
+            elif isinstance(v, dict):
+                out[k] = _walk(v, seen)
+            elif isinstance(v, list):
+                out[k] = [_walk(item, seen) for item in v]
+            else:
+                out[k] = v
+        return out
+
+    sanitized = _walk(schema)
+    if not isinstance(sanitized, dict) or not sanitized:
+        raise DirectVisionError(400, "Invalid JSON Schema provided in response_format.")
+    return sanitized
+
+
+def _parse_response_format(
+    response_format: Optional[Dict[str, Any]],
+    upstream_model: str,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Translate OpenAI response_format into Cloud Code generationConfig fields and
+    optional system prompt guidance (e.g. for Claude models where responseSchema is rejected).
+    Returns (response_mime_type, response_schema, extra_system_instruction).
+    """
+    if not response_format:
+        return None, None, None
+    if not isinstance(response_format, dict):
+        raise DirectVisionError(400, "response_format must be a JSON object.")
+
+    fmt_type = response_format.get("type")
+    if fmt_type in (None, "text"):
+        return None, None, None
+
+    is_claude = "claude" in upstream_model.lower()
+
+    if fmt_type == "json_object":
+        instruction = (
+            "Return valid raw JSON only, without markdown code fences or explanatory text."
+        )
+        return "application/json", None, instruction
+
+    if fmt_type == "json_schema":
+        js_block = response_format.get("json_schema")
+        if not isinstance(js_block, dict):
+            raise DirectVisionError(400, "response_format.json_schema must be an object.")
+        raw_schema = js_block.get("schema")
+        if not isinstance(raw_schema, dict) or not raw_schema:
+            raise DirectVisionError(400, "response_format.json_schema.schema must be a non-empty object.")
+
+        if is_claude:
+            # Cloud Code rejects responseSchema on Claude ("tool_choice: type tool/any not supported");
+            # enforce schema via systemInstruction + responseMimeType instead.
+            instruction = (
+                "Return valid raw JSON only, without markdown code fences or explanatory text. "
+                "Conform strictly to this JSON Schema:\n"
+                f"{json.dumps(raw_schema, ensure_ascii=False)}"
+            )
+            return "application/json", None, instruction
+
+        clean_schema = _sanitize_gemini_schema(raw_schema)
+        return "application/json", clean_schema, None
+
+    raise DirectVisionError(
+        400,
+        f"Unsupported response_format.type '{fmt_type}'. Expected 'text', 'json_object', or 'json_schema'.",
+    )
+
+
 class DirectVisionClient:
     """
     Fast direct multimodal client calling Google Cloud Code v1internal endpoints
@@ -304,6 +422,35 @@ class DirectVisionClient:
         self._cached_project_id: Optional[str] = None
         self._project_cached_at: float = 0.0
         self._project_lock = asyncio.Lock()
+        self._http_client: Optional[httpx.AsyncClient] = None
+        self._http_client_lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def _http_session(self, timeout: Optional[float] = None) -> AsyncGenerator[httpx.AsyncClient, None]:
+        """
+        Reuse a persistent httpx.AsyncClient connection pool in production while
+        respecting test monkeypatches on httpx.AsyncClient.
+        """
+        effective_timeout = timeout if timeout is not None else self.settings.direct_mode_timeout
+        if httpx.AsyncClient is not _REAL_HTTPX_ASYNC_CLIENT:
+            async with httpx.AsyncClient(timeout=effective_timeout) as client:
+                yield client
+            return
+
+        if self._http_client is None or self._http_client.is_closed:
+            async with self._http_client_lock:
+                if self._http_client is None or self._http_client.is_closed:
+                    self._http_client = _REAL_HTTPX_ASYNC_CLIENT(
+                        timeout=self.settings.direct_mode_timeout,
+                        limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+                    )
+        yield self._http_client
+
+    async def aclose(self) -> None:
+        """Close the shared upstream HTTP connection pool on shutdown."""
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
 
     @property
     def settings(self) -> Settings:
@@ -324,8 +471,8 @@ class DirectVisionClient:
         Map an OpenAI / Antigravity model ID and optional effort level into a
         direct Cloud Code upstream model ID and optional Gemini thinkingLevel.
         """
-        raw_model = (model or self.settings.default_model or self.settings.direct_vision_model).strip()
-        fallback_model = self.settings.direct_vision_model
+        raw_model = (model or self.settings.default_model or self.settings.direct_mode_model).strip()
+        fallback_model = self.settings.direct_mode_model
 
         suffix_match = EFFORT_SUFFIX_RE.search(raw_model)
         embedded_effort = suffix_match.group(1).lower() if suffix_match else None
@@ -442,6 +589,7 @@ class DirectVisionClient:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, Dict[str, Any], int]:
         """
         Convert OpenAI ChatCompletion parameters into a Cloud Code v1internal request body.
@@ -450,8 +598,12 @@ class DirectVisionClient:
         if not messages:
             raise DirectVisionError(400, "messages list cannot be empty")
 
-        max_bytes = int(self.settings.direct_vision_max_image_mb * 1024 * 1024)
+        max_bytes = int(self.settings.direct_mode_max_image_mb * 1024 * 1024)
         upstream_model, thinking_level = self.resolve_direct_model(model, effort)
+        resp_mime, resp_schema, resp_system_hint = _parse_response_format(
+            response_format,
+            upstream_model,
+        )
 
         system_texts: List[str] = []
         contents: List[Dict[str, Any]] = []
@@ -493,6 +645,9 @@ class DirectVisionClient:
         if not contents:
             raise DirectVisionError(400, "At least one non-empty user or assistant message is required.")
 
+        if resp_system_hint:
+            system_texts.append(resp_system_hint)
+
         inner_request: Dict[str, Any] = {"contents": contents}
 
         if system_texts:
@@ -509,6 +664,10 @@ class DirectVisionClient:
             generation_config["maxOutputTokens"] = max_tokens
         if thinking_level:
             generation_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
+        if resp_mime:
+            generation_config["responseMimeType"] = resp_mime
+        if resp_schema is not None:
+            generation_config["responseSchema"] = resp_schema
 
         if generation_config:
             inner_request["generationConfig"] = generation_config
@@ -527,6 +686,7 @@ class DirectVisionClient:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> PreparedDirectRequest:
         """
         Validate rotator connectivity and build the Cloud Code payload upfront so
@@ -547,6 +707,7 @@ class DirectVisionClient:
             temperature=temperature,
             top_p=top_p,
             max_tokens=max_tokens,
+            response_format=response_format,
         )
 
         alive = await app_config.is_rotator_alive(rotator_url)
@@ -576,7 +737,7 @@ class DirectVisionClient:
                 return self._cached_project_id
 
             try:
-                async with httpx.AsyncClient(timeout=15.0) as client:
+                async with self._http_session(timeout=15.0) as client:
                     resp = await client.post(
                         f"{rotator_url}/v1internal:loadCodeAssist",
                         headers=self._headers(),
@@ -627,7 +788,7 @@ class DirectVisionClient:
         )
 
         try:
-            async with httpx.AsyncClient(timeout=self.settings.direct_vision_timeout) as client:
+            async with self._http_session(timeout=self.settings.direct_mode_timeout) as client:
                 resp = await client.post(url, headers=self._headers(), json=body)
                 if resp.status_code != 200 and self._needs_project_retry(resp.status_code, resp.text):
                     project_id = await self._fetch_project_id(prepared.rotator_url, force_refresh=True)
@@ -711,7 +872,7 @@ class DirectVisionClient:
         finish_reason = "stop"
 
         try:
-            async with httpx.AsyncClient(timeout=self.settings.direct_vision_timeout) as client:
+            async with self._http_session(timeout=self.settings.direct_mode_timeout) as client:
                 for attempt in range(2):
                     async with client.stream("POST", url, headers=self._headers(), json=body) as resp:
                         if resp.status_code != 200:

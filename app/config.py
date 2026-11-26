@@ -1,7 +1,10 @@
+import asyncio
 import logging
+import socket
 from functools import lru_cache
-from typing import Optional
-import httpx
+from typing import Optional, Tuple
+from urllib.parse import urlparse
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger("antigravity.config")
@@ -18,11 +21,48 @@ class Settings(BaseSettings):
     default_model: str = "gemini-4-hydrogen-high"
     api_session_prefix: str = "[API] "
 
-    # Direct multimodal / vision path via antigravity-rotator (no agy subprocess)
-    direct_vision_enabled: bool = True
-    direct_vision_model: str = "gemini-4-hydrogen-sonar"
-    direct_vision_timeout: float = 120.0
-    direct_vision_max_image_mb: float = 20.0
+    # Direct HTTP/SSE path via antigravity-rotator (no agy subprocess)
+    default_direct_mode: bool = False
+    direct_mode_model: str = Field(
+        default="gemini-4-hydrogen-sonar",
+        validation_alias=AliasChoices(
+            "direct_mode_model",
+            "DIRECT_MODE_MODEL",
+            "direct_vision_model",
+            "DIRECT_VISION_MODEL",
+        ),
+    )
+    direct_mode_timeout: float = Field(
+        default=120.0,
+        validation_alias=AliasChoices(
+            "direct_mode_timeout",
+            "DIRECT_MODE_TIMEOUT",
+            "direct_vision_timeout",
+            "DIRECT_VISION_TIMEOUT",
+        ),
+    )
+    direct_mode_max_image_mb: float = Field(
+        default=20.0,
+        validation_alias=AliasChoices(
+            "direct_mode_max_image_mb",
+            "DIRECT_MODE_MAX_IMAGE_MB",
+            "direct_vision_max_image_mb",
+            "DIRECT_VISION_MAX_IMAGE_MB",
+        ),
+    )
+
+    # Backward-compatible attribute aliases for legacy DIRECT_VISION_* naming
+    @property
+    def direct_vision_model(self) -> str:
+        return self.direct_mode_model
+
+    @property
+    def direct_vision_timeout(self) -> float:
+        return self.direct_mode_timeout
+
+    @property
+    def direct_vision_max_image_mb(self) -> float:
+        return self.direct_mode_max_image_mb
 
     # Logging settings (matches rotator: 5MB limit, 2 backups)
     log_file: str = "api.log"
@@ -33,6 +73,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
 
@@ -41,20 +82,35 @@ def get_settings() -> Settings:
     return Settings()
 
 
+def _parse_host_port(url: Optional[str]) -> Optional[Tuple[str, int]]:
+    if not url:
+        return None
+    parsed = urlparse(url.strip())
+    if not parsed.hostname:
+        return None
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return parsed.hostname, port
+
+
 async def is_rotator_alive(url: Optional[str] = None, timeout: float = 1.0) -> bool:
     """
-    Check if Antigravity Rotator is reachable at the given URL.
-    Returns True if an HTTP connection is successfully established (any HTTP status code).
+    Check if Antigravity Rotator is listening at the given URL via a fast local TCP connect.
+    Avoids sending HTTP GET / through the proxy to upstream Google servers.
     """
     target_url = url or get_settings().rotator_url
-    if not target_url:
+    host_port = _parse_host_port(target_url)
+    if not host_port:
         return False
+    host, port = host_port
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            # We just need to verify that port is open and server is listening
-            await client.get(target_url)
-            return True
-    except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError):
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return True
+    except (OSError, asyncio.TimeoutError):
         return False
     except Exception as exc:
         logger.debug("Rotator check exception: %s", exc)
@@ -63,16 +119,17 @@ async def is_rotator_alive(url: Optional[str] = None, timeout: float = 1.0) -> b
 
 def is_rotator_alive_sync(url: Optional[str] = None, timeout: float = 1.0) -> bool:
     """
-    Synchronous check for rotator availability.
+    Synchronous TCP reachability check for rotator availability.
     """
     target_url = url or get_settings().rotator_url
-    if not target_url:
+    host_port = _parse_host_port(target_url)
+    if not host_port:
         return False
+    host, port = host_port
     try:
-        with httpx.Client(timeout=timeout) as client:
-            client.get(target_url)
+        with socket.create_connection((host, port), timeout=timeout):
             return True
-    except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError):
+    except OSError:
         return False
     except Exception as exc:
         logger.debug("Rotator sync check exception: %s", exc)

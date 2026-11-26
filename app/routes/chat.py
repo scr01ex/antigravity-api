@@ -68,17 +68,16 @@ async def chat_completions(
     direct_override = request.direct if request.direct is not None else x_direct_mode
 
     if has_media:
-        if direct_override is False or not settings.direct_vision_enabled:
+        if direct_override is False:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "Multimodal/image messages require direct vision mode "
-                    "(DIRECT_VISION_ENABLED=true and direct!=false)."
-                ),
+                detail="Multimodal/image messages require direct mode (direct cannot be false).",
             )
         use_direct = True
+    elif direct_override is not None:
+        use_direct = bool(direct_override)
     else:
-        use_direct = bool(direct_override is True)
+        use_direct = bool(settings.default_direct_mode)
 
     if use_direct:
         conversation_id = request.conversation_id or x_conversation_id
@@ -95,6 +94,7 @@ async def chat_completions(
                 temperature=request.temperature,
                 top_p=request.top_p,
                 max_tokens=request.max_tokens,
+                response_format=request.response_format,
             )
         except DirectVisionError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

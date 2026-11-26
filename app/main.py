@@ -19,6 +19,7 @@ from app.bridge import bridge
 from app.config import get_settings, is_rotator_alive
 from app.logging_config import setup_logging
 from app.routes import agent, chat, system
+from app.vision import direct_client
 
 setup_logging()
 logger = logging.getLogger("antigravity.main")
@@ -30,12 +31,12 @@ async def lifespan(app: FastAPI):
     logger.info("==================================================")
     logger.info(" Antigravity API Bridge v%s starting...", __version__)
     logger.info(
-        " Host: %s:%d | Safe Mode: %s | Direct Vision: %s (%s)",
+        " Host: %s:%d | Safe Mode: %s | Default Direct Mode: %s (%s)",
         settings.host,
         settings.port,
         settings.safe_mode,
-        settings.direct_vision_enabled,
-        settings.direct_vision_model,
+        settings.default_direct_mode,
+        settings.direct_mode_model,
     )
 
     rotator_ok = await is_rotator_alive(settings.rotator_url)
@@ -61,6 +62,7 @@ async def lifespan(app: FastAPI):
 
     logger.info("==================================================")
     yield
+    await direct_client.aclose()
     logger.info("Antigravity API Bridge stopped.")
 
 

@@ -161,10 +161,10 @@ Settings can be customized via the `.env` file in the project root:
 | `ROTATOR_URL` | `http://127.0.0.1:8888` | Upstream rotator address (leave empty to disable) |
 | `SAFE_MODE` | `true` | `true` enforces `--sandbox`; `false` enables `--dangerously-skip-permissions` |
 | `DEFAULT_MODEL` | `gemini-4-hydrogen-high` | Fallback model if not requested by client |
-| `DIRECT_VISION_ENABLED` | `true` | Route multimodal requests directly through `antigravity-rotator` |
-| `DIRECT_VISION_MODEL` | `gemini-4-hydrogen-sonar` | Default direct Cloud Code model when an `agy`-only slug is requested |
-| `DIRECT_VISION_TIMEOUT` | `120` | HTTP timeout in seconds for direct upstream requests |
-| `DIRECT_VISION_MAX_IMAGE_MB` | `20` | Maximum allowed decoded image size in MB |
+| `DEFAULT_DIRECT_MODE` | `false` | `true` routes all `/v1/chat/completions` requests via direct mode by default unless `direct: false` is passed |
+| `DIRECT_MODE_MODEL` | `gemini-4-hydrogen-sonar` | Default direct Cloud Code model when an `agy`-only slug is requested |
+| `DIRECT_MODE_TIMEOUT` | `120` | HTTP timeout in seconds for direct upstream requests |
+| `DIRECT_MODE_MAX_IMAGE_MB` | `20` | Maximum allowed decoded image size in MB |
 | `API_SESSION_PREFIX` | `[API] ` | Prefix added to first prompt turn for session titling |
 | `LOG_FILE` | `api.log` | Rotating log file path |
 | `LOG_MAX_BYTES` | `5242880` | Maximum log size before rotation (5 MB) |
@@ -189,8 +189,8 @@ Example response:
   "rotator_url": "http://127.0.0.1:8888",
   "safe_mode": true,
   "default_model": "gemini-4-hydrogen-high",
-  "direct_vision_enabled": true,
-  "direct_vision_model": "gemini-4-hydrogen-sonar"
+  "default_direct_mode": false,
+  "direct_mode_model": "gemini-4-hydrogen-sonar"
 }
 ```
 
@@ -281,7 +281,7 @@ curl -s http://127.0.0.1:8000/v1/agent/run \
 
 ### 6. Direct Mode and Vision
 
-`/v1/chat/completions` supports two execution modes: the `agy` CLI agent for workspace tasks and stateful sessions, and a direct HTTP/SSE path through `antigravity-rotator` for stateless text or image requests without `agy` overhead. Image requests route through the direct path automatically; text-only requests can opt in via `"direct": true` or the `X-Direct-Mode: true` header.
+`/v1/chat/completions` supports two execution modes: the `agy` CLI agent for workspace tasks and stateful sessions, and a direct HTTP/SSE path through `antigravity-rotator` for stateless text or image requests without `agy` overhead. Image requests route through the direct path automatically. Text-only requests follow `DEFAULT_DIRECT_MODE` (`false` by default) and can override it per request via `"direct": true`/`false` or the `X-Direct-Mode` header.
 
 ```bash
 # Direct text request without spawning agy

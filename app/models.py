@@ -73,6 +73,13 @@ class ChatCompletionRequest(BaseModel):
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     max_tokens: Optional[int] = None
+    response_format: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Structured output format (used in direct mode): "
+            "{'type': 'text' | 'json_object' | 'json_schema', 'json_schema': {...}}"
+        ),
+    )
     presence_penalty: Optional[float] = None
     frequency_penalty: Optional[float] = None
     user: Optional[str] = None
@@ -140,8 +147,8 @@ class HealthResponse(BaseModel):
     rotator_url: Optional[str] = None
     safe_mode: bool
     default_model: str
-    direct_vision_enabled: bool = True
-    direct_vision_model: str = "gemini-4-hydrogen-sonar"
+    default_direct_mode: bool = False
+    direct_mode_model: str = "gemini-4-hydrogen-sonar"
 
 
 class CleanupRequest(BaseModel):
