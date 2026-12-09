@@ -67,15 +67,15 @@ async def chat_completions(
     has_media = messages_contain_media(request.messages)
     direct_override = request.direct if request.direct is not None else x_direct_mode
 
-    if has_media:
-        if direct_override is False:
+    if direct_override is not None:
+        if has_media and direct_override is False and not settings.vision_via_agy_cli:
             raise HTTPException(
                 status_code=400,
                 detail="Multimodal/image messages require direct mode (direct cannot be false).",
             )
-        use_direct = True
-    elif direct_override is not None:
         use_direct = bool(direct_override)
+    elif has_media:
+        use_direct = not bool(settings.vision_via_agy_cli)
     else:
         use_direct = bool(settings.default_direct_mode)
 
@@ -131,7 +131,31 @@ async def chat_completions(
         )
 
     conversation_id = request.conversation_id or x_conversation_id
-    prompt = _extract_prompt(request, conversation_id)
+    add_dirs = None
+    cleanup_dirs = None
+
+    if has_media:
+        try:
+            prompt, media_dir, image_count = await direct_client.materialize_media_for_agy(
+                messages=request.messages,
+                conversation_id=conversation_id,
+                response_format=request.response_format,
+            )
+        except DirectVisionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        if media_dir:
+            add_dirs = [media_dir]
+            cleanup_dirs = [media_dir]
+            logger.info("[Chat] Routing %d image attachment(s) via agy CLI (--add-dir %s)", image_count, media_dir)
+    else:
+        prompt = _extract_prompt(request, conversation_id)
+
+    bridge_kwargs = {}
+    if add_dirs:
+        bridge_kwargs["add_dirs"] = add_dirs
+        bridge_kwargs["cleanup_dirs"] = cleanup_dirs
+    if settings.auto_cleanup_api_conversations:
+        bridge_kwargs["auto_cleanup_conversation"] = True
 
     if request.stream:
         return StreamingResponse(
@@ -143,6 +167,7 @@ async def chat_completions(
                 effort=request.effort,
                 cwd=request.cwd,
                 dangerously_skip_permissions=request.dangerously_skip_permissions,
+                **bridge_kwargs,
             ),
             media_type="text/event-stream",
             headers={
@@ -161,6 +186,7 @@ async def chat_completions(
         effort=request.effort,
         cwd=request.cwd,
         dangerously_skip_permissions=request.dangerously_skip_permissions,
+        **bridge_kwargs,
     )
 
     headers = {}

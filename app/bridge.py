@@ -358,8 +358,9 @@ class AgyBridge:
                 logger.error("[Bridge] Error querying conversation_summaries in %s: %s", db_path, exc)
 
         # Allow target deletion if explicit conversation_id was not yet in summaries table
-        if conversation_id and not targets_dict and not only_api:
-            targets_dict[conversation_id] = {"id": conversation_id, "title": conversation_id}
+        if conversation_id and not targets_dict:
+            if not only_api or conversation_id in self._api_conversation_ids:
+                targets_dict[conversation_id] = {"id": conversation_id, "title": conversation_id}
 
         targets_to_delete = list(targets_dict.values())
         deleted_records: List[Dict[str, str]] = []
@@ -504,6 +505,24 @@ class AgyBridge:
 
         return candidate, None
 
+    async def _auto_cleanup_conversation(self, conversation_id: str) -> None:
+        """
+        Automatically remove an ephemeral API conversation after agy finishes.
+        Runs twice (immediately and after a brief delay) to catch asynchronous DB/cache writes.
+        """
+        if not conversation_id:
+            return
+        try:
+            self._api_conversation_ids.add(conversation_id)
+            await self.cleanup_conversations(conversation_id=conversation_id, only_api=True)
+            await asyncio.sleep(1.5)
+            self._api_conversation_ids.add(conversation_id)
+            await self.cleanup_conversations(conversation_id=conversation_id, only_api=True)
+        except Exception as exc:
+            logger.debug("[Bridge] Auto-cleanup failed for %s: %s", conversation_id, exc)
+        finally:
+            self._api_conversation_ids.discard(conversation_id)
+
     def _build_command(
         self,
         prompt: str,
@@ -512,6 +531,7 @@ class AgyBridge:
         mode: Optional[str] = None,
         effort: Optional[str] = None,
         dangerously_skip_permissions: Optional[bool] = None,
+        add_dirs: Optional[List[str]] = None,
     ) -> List[str]:
         """
         Construct CLI argument list for agy non-interactive execution.
@@ -520,6 +540,11 @@ class AgyBridge:
 
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
+
+        if add_dirs:
+            for extra_dir in add_dirs:
+                if extra_dir:
+                    cmd.extend(["--add-dir", extra_dir])
 
         target_model, effort = self._resolve_model_and_effort(model, effort)
         if target_model:
@@ -553,6 +578,9 @@ class AgyBridge:
         effort: Optional[str] = None,
         cwd: Optional[str] = None,
         dangerously_skip_permissions: Optional[bool] = None,
+        add_dirs: Optional[List[str]] = None,
+        cleanup_dirs: Optional[List[str]] = None,
+        auto_cleanup_conversation: Optional[bool] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Asynchronously execute agy and yield parsed NDJSON event objects.
@@ -570,6 +598,7 @@ class AgyBridge:
             mode=mode,
             effort=effort,
             dangerously_skip_permissions=dangerously_skip_permissions,
+            add_dirs=add_dirs,
         )
         env = await self._prepare_env()
         work_dir = cwd or os.getcwd()
@@ -643,8 +672,21 @@ class AgyBridge:
                         pass
                 logger.debug("[Bridge] agy process terminated successfully.")
 
+            if cleanup_dirs:
+                for tmp_dir in cleanup_dirs:
+                    if tmp_dir and os.path.isdir(tmp_dir):
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+
             if captured_conv_id:
-                asyncio.create_task(self._ensure_api_title(captured_conv_id))
+                use_auto_cleanup = (
+                    auto_cleanup_conversation
+                    if auto_cleanup_conversation is not None
+                    else self.settings.auto_cleanup_api_conversations
+                )
+                if use_auto_cleanup and conversation_id is None:
+                    asyncio.create_task(self._auto_cleanup_conversation(captured_conv_id))
+                else:
+                    asyncio.create_task(self._ensure_api_title(captured_conv_id))
 
     async def stream_openai_chunks(
         self,
@@ -655,6 +697,9 @@ class AgyBridge:
         effort: Optional[str] = None,
         cwd: Optional[str] = None,
         dangerously_skip_permissions: Optional[bool] = None,
+        add_dirs: Optional[List[str]] = None,
+        cleanup_dirs: Optional[List[str]] = None,
+        auto_cleanup_conversation: Optional[bool] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Stream responses formatted as OpenAI-compatible SSE data chunks.
@@ -684,6 +729,9 @@ class AgyBridge:
             effort=effort,
             cwd=cwd,
             dangerously_skip_permissions=dangerously_skip_permissions,
+            add_dirs=add_dirs,
+            cleanup_dirs=cleanup_dirs,
+            auto_cleanup_conversation=auto_cleanup_conversation,
         ):
             event_type = event.get("event")
 
@@ -743,6 +791,9 @@ class AgyBridge:
         effort: Optional[str] = None,
         cwd: Optional[str] = None,
         dangerously_skip_permissions: Optional[bool] = None,
+        add_dirs: Optional[List[str]] = None,
+        cleanup_dirs: Optional[List[str]] = None,
+        auto_cleanup_conversation: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Execute agy and collect full response synchronously.
@@ -765,6 +816,9 @@ class AgyBridge:
             effort=effort,
             cwd=cwd,
             dangerously_skip_permissions=dangerously_skip_permissions,
+            add_dirs=add_dirs,
+            cleanup_dirs=cleanup_dirs,
+            auto_cleanup_conversation=auto_cleanup_conversation,
         ):
             event_type = event.get("event")
             if event_type == "init":

@@ -23,6 +23,8 @@ class Settings(BaseSettings):
 
     # Direct HTTP/SSE path via antigravity-rotator (no agy subprocess)
     default_direct_mode: bool = False
+    vision_via_agy_cli: bool = True
+    auto_cleanup_api_conversations: bool = True
     direct_mode_model: str = Field(
         default="gemini-4-hydrogen-sonar",
         validation_alias=AliasChoices(

@@ -4,7 +4,10 @@ import binascii
 import copy
 import json
 import logging
+import os
 import re
+import shutil
+import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -38,6 +41,18 @@ MIME_ALIASES = {
     "image/jpg": "image/jpeg",
     "image/pjpeg": "image/jpeg",
     "image/x-png": "image/png",
+}
+
+MIME_TO_EXT = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/tiff": ".tiff",
+    "application/pdf": ".pdf",
 }
 
 DATA_URI_RE = re.compile(r"^data:([^;,\s]+);base64,(.+)$", re.DOTALL | re.IGNORECASE)
@@ -962,6 +977,95 @@ class DirectVisionClient:
             created=created_time,
         )
         yield format_openai_done()
+
+
+    async def materialize_media_for_agy(
+        self,
+        messages: List[ChatMessage],
+        conversation_id: Optional[str] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, Optional[str], int]:
+        """
+        Save any media/image attachments from OpenAI messages into a temporary directory
+        and construct a prompt referencing the local file paths for agy CLI (--add-dir).
+        Returns (prompt_text, temp_dir_or_None, attachment_count).
+        Caller is responsible for removing temp_dir when done.
+        """
+        if not messages:
+            raise DirectVisionError(400, "messages list cannot be empty")
+
+        max_bytes = int(self.settings.direct_mode_max_image_mb * 1024 * 1024)
+        target_messages = [messages[-1]] if conversation_id else messages
+        temp_dir: Optional[str] = None
+        attachment_count = 0
+        formatted_turns: List[str] = []
+
+        try:
+            for msg in target_messages:
+                role = (msg.role or "user").lower()
+                if isinstance(msg.content, str):
+                    turn_text = msg.content
+                elif isinstance(msg.content, list):
+                    turn_parts: List[str] = []
+                    for part in msg.content:
+                        converted, is_media = await self._convert_part(part, max_bytes=max_bytes)
+                        if not converted:
+                            continue
+                        if is_media and "inlineData" in converted:
+                            inline = converted["inlineData"]
+                            mime = inline.get("mimeType", "image/png")
+                            raw_bytes = base64.b64decode(inline["data"])
+                            if temp_dir is None:
+                                temp_dir = tempfile.mkdtemp(prefix="agy_media_")
+                            attachment_count += 1
+                            ext = MIME_TO_EXT.get(mime, ".bin")
+                            file_path = os.path.join(temp_dir, f"attachment_{attachment_count}{ext}")
+                            with open(file_path, "wb") as fh:
+                                fh.write(raw_bytes)
+                            turn_parts.append(f"[Attached file {attachment_count}: {file_path}]")
+                        elif "text" in converted:
+                            turn_parts.append(converted["text"])
+                    turn_text = "\n".join(turn_parts)
+                else:
+                    turn_text = str(msg.content)
+
+                if len(target_messages) == 1:
+                    formatted_turns.append(turn_text)
+                elif role in ("system", "developer"):
+                    formatted_turns.append(f"[System Instruction]:\n{turn_text}")
+                elif role == "assistant":
+                    formatted_turns.append(f"[Assistant]:\n{turn_text}")
+                else:
+                    formatted_turns.append(f"[User]:\n{turn_text}")
+
+            prompt = "\n\n".join(formatted_turns)
+
+            if attachment_count > 0:
+                prompt = (
+                    "Inspect the attached local file(s) using your file-reading tool before answering.\n\n"
+                    + prompt
+                )
+
+            if isinstance(response_format, dict):
+                fmt_type = response_format.get("type")
+                if fmt_type == "json_object":
+                    prompt += "\n\nRespond with a valid JSON object only."
+                elif fmt_type == "json_schema":
+                    schema_block = response_format.get("json_schema") or {}
+                    schema = schema_block.get("schema") if isinstance(schema_block, dict) else None
+                    if isinstance(schema, dict):
+                        prompt += (
+                            "\n\nRespond with valid JSON only, strictly conforming to this JSON Schema:\n"
+                            + json.dumps(schema, ensure_ascii=False)
+                        )
+                    else:
+                        prompt += "\n\nRespond with valid JSON only."
+
+            return prompt, temp_dir, attachment_count
+        except Exception:
+            if temp_dir and os.path.isdir(temp_dir):
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
 
 
 direct_client = DirectVisionClient()
