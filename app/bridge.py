@@ -122,10 +122,12 @@ class AgyBridge:
         existing = [str(d) for d in candidates if d.is_dir()]
         return existing or [str(c) for c in candidates[:2]]
 
-    async def _prepare_env(self) -> Dict[str, str]:
+    async def _prepare_env(self, rotator_pool: Optional[str] = None) -> Dict[str, str]:
         """
         Prepare environment variables for the agy process.
         Injects CLOUD_CODE_URL if antigravity-rotator is responsive.
+        When rotator_pool is specified (e.g. 'api'), appends /pool/<rotator_pool>
+        so antigravity-rotator routes the CLI session to that account pool.
         """
         env = os.environ.copy()
         rotator_url = self.settings.rotator_url
@@ -133,8 +135,11 @@ class AgyBridge:
         if rotator_url:
             alive = await is_rotator_alive(rotator_url)
             if alive:
-                env["CLOUD_CODE_URL"] = rotator_url
-                logger.info("[Bridge] Antigravity Rotator is alive at %s. Injected CLOUD_CODE_URL.", rotator_url)
+                target_url = rotator_url.rstrip("/")
+                if rotator_pool and "/pool/" not in target_url and "/account/" not in target_url:
+                    target_url = f"{target_url}/pool/{rotator_pool.strip('/')}"
+                env["CLOUD_CODE_URL"] = target_url
+                logger.info("[Bridge] Antigravity Rotator is alive at %s. Injected CLOUD_CODE_URL.", target_url)
             else:
                 logger.debug("[Bridge] Rotator at %s not responding; running with default environment.", rotator_url)
         return env
@@ -581,6 +586,7 @@ class AgyBridge:
         add_dirs: Optional[List[str]] = None,
         cleanup_dirs: Optional[List[str]] = None,
         auto_cleanup_conversation: Optional[bool] = None,
+        rotator_pool: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Asynchronously execute agy and yield parsed NDJSON event objects.
@@ -600,7 +606,7 @@ class AgyBridge:
             dangerously_skip_permissions=dangerously_skip_permissions,
             add_dirs=add_dirs,
         )
-        env = await self._prepare_env()
+        env = await self._prepare_env(rotator_pool=rotator_pool)
         work_dir = cwd or os.getcwd()
 
         logger.info("[Bridge] Launching agy process in %s: %s", work_dir, " ".join(cmd[:6]))
@@ -700,6 +706,7 @@ class AgyBridge:
         add_dirs: Optional[List[str]] = None,
         cleanup_dirs: Optional[List[str]] = None,
         auto_cleanup_conversation: Optional[bool] = None,
+        rotator_pool: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Stream responses formatted as OpenAI-compatible SSE data chunks.
@@ -732,6 +739,7 @@ class AgyBridge:
             add_dirs=add_dirs,
             cleanup_dirs=cleanup_dirs,
             auto_cleanup_conversation=auto_cleanup_conversation,
+            rotator_pool=rotator_pool,
         ):
             event_type = event.get("event")
 
@@ -794,6 +802,7 @@ class AgyBridge:
         add_dirs: Optional[List[str]] = None,
         cleanup_dirs: Optional[List[str]] = None,
         auto_cleanup_conversation: Optional[bool] = None,
+        rotator_pool: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Execute agy and collect full response synchronously.
@@ -819,6 +828,7 @@ class AgyBridge:
             add_dirs=add_dirs,
             cleanup_dirs=cleanup_dirs,
             auto_cleanup_conversation=auto_cleanup_conversation,
+            rotator_pool=rotator_pool,
         ):
             event_type = event.get("event")
             if event_type == "init":

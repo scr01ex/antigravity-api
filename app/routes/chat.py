@@ -154,6 +154,8 @@ async def chat_completions(
     if add_dirs:
         bridge_kwargs["add_dirs"] = add_dirs
         bridge_kwargs["cleanup_dirs"] = cleanup_dirs
+    if has_media:
+        bridge_kwargs["rotator_pool"] = "api"
     if settings.auto_cleanup_api_conversations:
         bridge_kwargs["auto_cleanup_conversation"] = True
 
